@@ -1135,11 +1135,12 @@
                     <th>Holati (O‘zgartirish)</th>
                     <th>Vaqti</th>
                     <th>🎙 Audio isbot</th>
+                    <th>Amallar</th>
                   </tr>
                 </thead>
                 <tbody id="orders-tbody">
                   <tr>
-                    <td colspan="6" style="text-align:center;padding:30px;color:var(--text-muted);">Buyurtmalar
+                    <td colspan="7" style="text-align:center;padding:30px;color:var(--text-muted);">Buyurtmalar
                       yuklanmoqda...</td>
                   </tr>
                 </tbody>
@@ -1332,11 +1333,20 @@
 
     function safeHttpsUrl(value) {
       try {
+        if (typeof value !== 'string') return '';
+        if (/^\/recordings\/[a-zA-Z0-9_-]{1,128}\.(?:wav|mp3)$/i.test(value)) {
+          return new URL(value, window.location.origin).href;
+        }
         const url = new URL(value);
         return url.protocol === 'https:' ? url.href : '';
       } catch {
         return '';
       }
+    }
+
+    function safeLocalRecordingUrl(value) {
+      const url = safeHttpsUrl(value);
+      return url.startsWith(`${window.location.origin}/recordings/`) ? url : '';
     }
 
     function formatUzDateTime(dateVal) {
@@ -1501,6 +1511,67 @@
       return data;
     }
 
+    async function fetchRecordingBlob(callId, download = false) {
+      const suffix = download ? '?download=1' : '';
+      const response = await fetch(`/api/recordings/${encodeURIComponent(callId)}${suffix}`, {
+        headers: { 'x-admin-key': getAdminKey() }
+      });
+      if (response.status === 401) {
+        handleLogout('Sessiya tugadi yoki admin kaliti o‘zgargan.');
+        throw new Error('Admin kalitini qayta kiriting.');
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || 'Audio yozuvini olib bo‘lmadi.');
+      }
+      return response.blob();
+    }
+
+    async function handleRecordingAction(action, callId) {
+      const popup = action === 'open' ? window.open('about:blank', '_blank') : null;
+      if (action === 'open' && !popup) {
+        showNotice('Yangi tab ochishga ruxsat bering.', 'error');
+        return;
+      }
+      if (popup) popup.opener = null;
+      try {
+        const blob = await fetchRecordingBlob(callId, action === 'download');
+        const url = URL.createObjectURL(blob);
+        if (popup) {
+          popup.location.href = url;
+        } else {
+          const extension = blob.type.includes('mpeg') ? 'mp3' : 'wav';
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `isbot_${callId}.${extension}`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } catch (error) {
+        popup?.close();
+        showNotice(error.message, 'error');
+      }
+    }
+
+    document.addEventListener('play', (event) => {
+      const player = event.target;
+      const callId = player?.dataset?.recordingCallId;
+      if (!callId || player.dataset.recordingLoaded || player.dataset.recordingLoading) return;
+      player.dataset.recordingLoading = 'true';
+      fetchRecordingBlob(callId)
+        .then((blob) => {
+          player.src = URL.createObjectURL(blob);
+          player.dataset.recordingLoaded = 'true';
+          player.play().catch((error) => console.error('Audio ijro etilmadi:', error));
+        })
+        .catch((error) => showNotice(error.message, 'error'))
+        .finally(() => {
+          delete player.dataset.recordingLoading;
+        });
+    }, true);
+
     async function loadProducts() {
       try {
         const { products } = await apiRequest('/api/products');
@@ -1565,7 +1636,7 @@
       document.querySelector('#stat-revenue').textContent = `${money.format(currentStats.revenue)} so‘m`;
 
       if (!allOrders.length) {
-        ordersTbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:30px;color:var(--text-muted);">Buyurtmalar topilmadi.</td></tr>`;
+        ordersTbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:30px;color:var(--text-muted);">Buyurtmalar topilmadi.</td></tr>`;
         renderPagination();
         return;
       }
@@ -1574,19 +1645,26 @@
         const total = (o.unit_price || 0) * (o.quantity || 1);
         const cleanPhone = o.customer_phone.replace(/\D/g, '');
         const dateStr = formatUzDateTime(o.created_at);
-        const audioUrl = safeHttpsUrl(o.recording_url);
+        const protectedAudio = !!o.call_id;
+        const localAudioUrl = !protectedAudio ? safeLocalRecordingUrl(o.recording_url) : '';
+        const externalAudioUrl = !protectedAudio && !localAudioUrl ? safeHttpsUrl(o.recording_url) : '';
 
-        const audioCell = audioUrl
+        const audioCell = localAudioUrl || externalAudioUrl || protectedAudio
           ? `
             <div style="display:flex;flex-direction:column;gap:4px;">
-              <audio controls src="${escapeHTML(audioUrl)}" preload="none" style="height:32px;width:180px;"></audio>
+              <audio controls ${localAudioUrl || externalAudioUrl
+                ? `src="${escapeHTML(localAudioUrl || externalAudioUrl)}"`
+                : `data-recording-call-id="${escapeHTML(o.call_id)}"`} preload="none" style="height:32px;width:180px;"></audio>
               <div style="display:flex;gap:8px;font-size:11px;">
-                <a href="${escapeHTML(audioUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600;">▶️ To‘liq ochish</a>
-                <a href="${escapeHTML(audioUrl)}" download="isbot_${cleanPhone}.wav" style="color:#059669;text-decoration:none;font-weight:600;">⬇️ Yuklab olish</a>
+                ${protectedAudio
+                  ? `<button type="button" data-recording-action="open" data-call-id="${escapeHTML(o.call_id)}" style="padding:0;border:0;background:none;color:var(--primary);font-size:11px;font-weight:600;cursor:pointer;">▶️ To‘liq ochish</button>
+                     <button type="button" data-recording-action="download" data-call-id="${escapeHTML(o.call_id)}" style="padding:0;border:0;background:none;color:#059669;font-size:11px;font-weight:600;cursor:pointer;">⬇️ Yuklab olish</button>`
+                  : `<a href="${escapeHTML(localAudioUrl || externalAudioUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600;">▶️ To‘liq ochish</a>
+                     <a href="${escapeHTML(localAudioUrl || externalAudioUrl)}" ${localAudioUrl ? `download="isbot_${cleanPhone}.${localAudioUrl.split('.').pop()}"` : 'target="_blank" rel="noopener noreferrer"'} style="color:#059669;text-decoration:none;font-weight:600;">⬇️ Yuklab olish</a>`}
               </div>
             </div>
           `
-          : `<span style="font-size:12px;color:var(--text-muted);font-style:italic;">Yozuv yuklanmoqda...</span>`;
+          : `<span style="font-size:12px;color:var(--text-muted);font-style:italic;">Audio yozuvi mavjud emas</span>`;
 
         const safeStatus = statuses.includes(o.status) ? o.status : 'Yangi';
         return `
@@ -1616,6 +1694,9 @@
             </td>
             <td>
               ${audioCell}
+            </td>
+            <td>
+              <button class="btn btn-danger" type="button" data-action="delete-order" data-order-id="${escapeHTML(o._id)}" style="padding:5px 9px;font-size:12px;">O‘chirish</button>
             </td>
           </tr>
         `;
@@ -1674,6 +1755,18 @@
       } catch (err) {
         showNotice(err.message, 'error');
         loadOrders();
+      }
+    }
+
+    async function deleteOrder(id) {
+      const order = allOrders.find((item) => item._id === id);
+      if (!confirm(`"${order?.customer_name || 'Ushbu'}" buyurtmasini o‘chirishni tasdiqlaysizmi?`)) return;
+      try {
+        await apiRequest(`/api/orders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showNotice('Buyurtma o‘chirildi.', 'success');
+        await loadOrders();
+      } catch (err) {
+        showNotice(err.message, 'error');
       }
     }
 
@@ -1777,6 +1870,14 @@
     ordersTbody.onchange = (event) => {
       const select = event.target.closest('select[data-order-id]');
       if (select) updateOrderStatus(select.dataset.orderId, select.value);
+    };
+    ordersTbody.onclick = (event) => {
+      const button = event.target.closest('button[data-action="delete-order"]');
+      if (button) deleteOrder(button.dataset.orderId);
+      const recordingButton = event.target.closest('button[data-recording-action]');
+      if (recordingButton) {
+        handleRecordingAction(recordingButton.dataset.recordingAction, recordingButton.dataset.callId);
+      }
     };
     productsMiniList.onclick = (event) => {
       const button = event.target.closest('button[data-action]');
@@ -2025,13 +2126,17 @@
         const costStr = c.cost ? `$${Number(c.cost).toFixed(4)}` : '$0.00';
 
         let audioHtml = '<span style="color:var(--text-muted);font-size:12px;">Yo‘q</span>';
-        const audioSrc = c.recording_file || c.recording_url;
-        if (audioSrc) {
-          const isLocal = !!c.recording_file;
-          const badgeText = isLocal ? '💾 Serverda' : '☁️ Vapi';
+        const localAudioUrl = !c.call_id ? safeLocalRecordingUrl(c.recording_file || c.recording_url) : '';
+        const externalAudioUrl = !c.call_id && !localAudioUrl ? safeHttpsUrl(c.recording_url) : '';
+        if (localAudioUrl || externalAudioUrl || c.call_id) {
+          const isLocal = !!localAudioUrl || !!c.call_id;
+          const audioSource = localAudioUrl || externalAudioUrl;
+          const badgeText = isLocal ? '💾 Serverda' : '☁️ Serverdan olinadi';
           audioHtml = `
             <div style="display:flex;flex-direction:column;gap:3px;">
-              <audio controls preload="none" src="${escapeHtml(audioSrc)}" style="height:28px;width:150px;"></audio>
+              <audio controls preload="none" ${audioSource
+                ? `src="${escapeHtml(audioSource)}"`
+                : `data-recording-call-id="${escapeHtml(c.call_id)}"`} style="height:28px;width:150px;"></audio>
               <small style="font-size:10px;color:${isLocal ? 'var(--success)' : 'var(--warning)'};font-weight:600;">${badgeText}</small>
             </div>
           `;
@@ -2077,6 +2182,12 @@
           if (call) openTranscriptModal(call);
         };
       });
+      callsTbody.onclick = (event) => {
+        const button = event.target.closest('button[data-recording-action]');
+        if (button) {
+          handleRecordingAction(button.dataset.recordingAction, button.dataset.callId);
+        }
+      };
     }
 
     function renderCallsPagination(total, pages, currentPage) {
@@ -2098,9 +2209,17 @@
       const started = new Date(call.started_at || call.created_at).toLocaleString('uz-UZ');
       transcriptModalSub.textContent = `${started} · Davomiyligi: ${formatDuration(call.duration_seconds)} · Sababi: ${call.ended_reason || 'Yakunlandi'}`;
 
-      const audioSrc = call.recording_file || call.recording_url;
-      if (audioSrc && transcriptAudioContainer && transcriptAudioPlayer) {
-        transcriptAudioPlayer.src = audioSrc;
+      const localAudioUrl = !call.call_id ? safeLocalRecordingUrl(call.recording_file || call.recording_url) : '';
+      const externalAudioUrl = !call.call_id && !localAudioUrl ? safeHttpsUrl(call.recording_url) : '';
+      if ((localAudioUrl || externalAudioUrl || call.call_id) && transcriptAudioContainer && transcriptAudioPlayer) {
+        transcriptAudioPlayer.removeAttribute('src');
+        delete transcriptAudioPlayer.dataset.recordingCallId;
+        delete transcriptAudioPlayer.dataset.recordingLoaded;
+        if (localAudioUrl || externalAudioUrl) {
+          transcriptAudioPlayer.src = localAudioUrl || externalAudioUrl;
+        } else {
+          transcriptAudioPlayer.dataset.recordingCallId = call.call_id;
+        }
         transcriptAudioContainer.style.display = 'block';
       } else if (transcriptAudioContainer) {
         transcriptAudioContainer.style.display = 'none';

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import mongoose from 'mongoose';
 
 process.env.WEBHOOK_SECRET ??= 'test-webhook-secret';
 process.env.ADMIN_API_KEY ??= 'test-admin-key';
 mongoose.set('bufferTimeoutMS', 100);
 
-const [{ app }, { Product }, { Order }, { Call }] = await Promise.all([
+const [{ app, downloadRecording, RECORDINGS_DIR }, { Product }, { Order }, { Call }] = await Promise.all([
   import('../server.js'),
   import('../models/Product.js'),
   import('../models/Order.js'),
@@ -208,6 +210,141 @@ test('admin endpoints report unavailable database after authentication', async (
     headers: { 'x-admin-key': process.env.ADMIN_API_KEY }
   });
   assert.equal(response.status, 503);
+});
+
+test('orders can be deleted by an authenticated admin', async (context) => {
+  const originalReadyState = mongoose.connection.readyState;
+  const originalFindByIdAndDelete = Order.findByIdAndDelete;
+  const deletedOrder = { _id: new mongoose.Types.ObjectId(), customer_name: 'Ali' };
+  let deletedId;
+
+  mongoose.connection.readyState = 1;
+  Order.findByIdAndDelete = async (id) => {
+    deletedId = id;
+    return deletedOrder;
+  };
+  context.after(() => {
+    mongoose.connection.readyState = originalReadyState;
+    Order.findByIdAndDelete = originalFindByIdAndDelete;
+  });
+
+  const unauthorized = await fetch(`${baseUrl}/api/orders/${deletedOrder._id}`, {
+    method: 'DELETE'
+  });
+  assert.equal(unauthorized.status, 401);
+
+  const response = await fetch(`${baseUrl}/api/orders/${deletedOrder._id}`, {
+    method: 'DELETE',
+    headers: { 'x-admin-key': process.env.ADMIN_API_KEY }
+  });
+  assert.equal(response.status, 200);
+  assert.equal(deletedId, String(deletedOrder._id));
+  assert.equal((await response.json()).order.customer_name, 'Ali');
+});
+
+test('recording downloader rejects non-audio responses instead of saving source text as wav', async (context) => {
+  const originalFetch = globalThis.fetch;
+  const callId = `invalid-audio-${Date.now()}`;
+  const filePath = path.join(RECORDINGS_DIR, `${callId}.wav`);
+  globalThis.fetch = async () => new Response('{"error":"recording expired"}', {
+    status: 200,
+    headers: { 'content-type': 'application/json' }
+  });
+  context.after(async () => {
+    globalThis.fetch = originalFetch;
+    await fs.rm(filePath, { force: true });
+  });
+
+  const result = await downloadRecording(
+    'https://storage.example/recording?X-Amz-Signature=test',
+    callId
+  );
+  assert.equal(result, null);
+  await assert.rejects(fs.access(filePath));
+});
+
+test('recording downloader serves validated local audio for playback and download', async (context) => {
+  const originalFetch = globalThis.fetch;
+  const callId = `valid-audio-${Date.now()}`;
+  const filePath = path.join(RECORDINGS_DIR, `${callId}.wav`);
+  const audio = Buffer.alloc(512);
+  audio.write('RIFF', 0);
+  audio.write('WAVE', 8);
+  audio.write('fmt ', 12);
+  audio.writeUInt32LE(16, 16);
+  audio.writeUInt16LE(1, 20);
+  audio.writeUInt16LE(1, 22);
+  audio.writeUInt32LE(8000, 24);
+  audio.writeUInt32LE(16000, 28);
+  audio.writeUInt16LE(2, 32);
+  audio.writeUInt16LE(16, 34);
+  audio.write('data', 36);
+  audio.writeUInt32LE(audio.length - 44, 40);
+  globalThis.fetch = async () => new Response(audio, {
+    status: 200,
+    headers: { 'content-type': 'audio/wav' }
+  });
+  context.after(async () => {
+    globalThis.fetch = originalFetch;
+    await fs.rm(filePath, { force: true });
+  });
+
+  const localUrl = await downloadRecording(
+    'https://storage.example/recording?X-Amz-Signature=test',
+    callId
+  );
+  assert.equal(localUrl, `/recordings/${callId}.wav`);
+
+  const response = await originalFetch(`${baseUrl}${localUrl}`);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /audio\/wav/);
+  assert.equal(Buffer.from(await response.arrayBuffer()).subarray(0, 4).toString(), 'RIFF');
+});
+
+test('admin recording endpoint serves audio and supports attachment downloads', async (context) => {
+  const originalReadyState = mongoose.connection.readyState;
+  const originalCallFindOne = Call.findOne;
+  const originalCallUpdateOne = Call.updateOne;
+  const originalOrderFindOne = Order.findOne;
+  const callId = `admin-audio-${Date.now()}`;
+  const filePath = path.join(RECORDINGS_DIR, `${callId}.wav`);
+  const audio = Buffer.alloc(512);
+  audio.write('RIFF', 0);
+  audio.write('WAVE', 8);
+  audio.write('fmt ', 12);
+  audio.write('data', 36);
+  audio.writeUInt32LE(audio.length - 44, 40);
+
+  await fs.writeFile(filePath, audio);
+  mongoose.connection.readyState = 1;
+  Call.findOne = () => ({
+    lean: async () => ({ call_id: callId, recording_file: `/recordings/${callId}.wav` })
+  });
+  Call.updateOne = async () => ({ acknowledged: true });
+  Order.findOne = () => ({ lean: async () => null });
+  context.after(async () => {
+    mongoose.connection.readyState = originalReadyState;
+    Call.findOne = originalCallFindOne;
+    Call.updateOne = originalCallUpdateOne;
+    Order.findOne = originalOrderFindOne;
+    await fs.rm(filePath, { force: true });
+  });
+
+  const url = `${baseUrl}/api/recordings/${callId}`;
+  const headers = { 'x-admin-key': process.env.ADMIN_API_KEY };
+  const unauthorized = await fetch(url);
+  assert.equal(unauthorized.status, 401);
+
+  const playback = await fetch(url, { headers });
+  assert.equal(playback.status, 200);
+  assert.match(playback.headers.get('content-type'), /audio\/wav/);
+  assert.match(playback.headers.get('content-disposition'), /^inline/);
+  await playback.arrayBuffer();
+
+  const download = await fetch(`${url}?download=1`, { headers });
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition'), /^attachment/);
+  await download.arrayBuffer();
 });
 
 test('orders API filters, paginates and returns period statistics', async (context) => {

@@ -123,35 +123,61 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '1mb' }));
 app.use('/recordings', express.static(RECORDINGS_DIR));
 
+function detectAudioExtension(buffer) {
+  if (
+    buffer.length > 200 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WAVE'
+  ) {
+    return 'wav';
+  }
+  if (
+    buffer.length > 200 &&
+    (buffer.toString('ascii', 0, 3) === 'ID3' ||
+      (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0))
+  ) {
+    return 'mp3';
+  }
+  return null;
+}
+
 export async function downloadRecording(url, callId) {
-  if (!callId) return null;
-  const fileName = `${callId}.wav`;
-  const filePath = path.join(RECORDINGS_DIR, fileName);
-  if (fs.existsSync(filePath)) {
+  if (typeof callId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(callId)) return null;
+  const saveAudioResponse = async (response) => {
+    if (!response.ok) return null;
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const extension = detectAudioExtension(buffer);
+    if (!extension) return null;
+
+    const fileName = `${callId}.${extension}`;
+    await fs.promises.writeFile(path.join(RECORDINGS_DIR, fileName), buffer);
+    console.log(`Audio saqlandi: ${fileName} (${(buffer.length / 1024).toFixed(1)} KB)`);
     return `/recordings/${fileName}`;
+  };
+
+  for (const extension of ['wav', 'mp3']) {
+    const fileName = `${callId}.${extension}`;
+    const filePath = path.join(RECORDINGS_DIR, fileName);
+    if (fs.existsSync(filePath)) {
+      const buffer = await fs.promises.readFile(filePath);
+      if (detectAudioExtension(buffer) === extension) {
+        return `/recordings/${fileName}`;
+      }
+    }
   }
 
-  // 1. Agar url imzoli bo'lsa (X-Amz-Signature bor bo'lsa) to'g'ridan-to'g'ri yuklab ko'ramiz
   if (url && typeof url === 'string' && url.includes('X-Amz-Signature=')) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
-      if (res.ok) {
-        const arrayBuffer = await res.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-        if (buffer.length > 200 && buffer.slice(0, 4).toString() === 'RIFF') {
-          await fs.promises.writeFile(filePath, buffer);
-          console.log(`Audio saqlandi (URL orqali): ${filePath} (${(buffer.length / 1024).toFixed(1)} KB)`);
-          return `/recordings/${fileName}`;
-        }
-      }
+      const localFile = await saveAudioResponse(res);
+      if (localFile) return localFile;
     } catch (err) {
       console.warn(`URL orqali audio yuklashda xato: ${err.message}`);
     }
   }
 
-  // 2. Vapi API orqali autentifikatsiyali yuklab olish (302 redirect orqali)
   const vapiApiKey = process.env.VAPI_PRIVATE_KEY || '14c72684-42b4-411e-b19c-e9b140290e99';
-  if (callId && vapiApiKey) {
+  if (vapiApiKey) {
     try {
       const vapiUrl = `https://api.vapi.ai/call/${callId}/mono-recording`;
       const redirectRes = await fetch(vapiUrl, {
@@ -167,17 +193,9 @@ export async function downloadRecording(url, callId) {
       }
 
       if (downloadUrl) {
-        // S3 / R2 presigned URL ga Authorization header yubormaymiz
         const audioRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(30000) });
-        if (audioRes.ok) {
-          const arrayBuffer = await audioRes.arrayBuffer();
-          const buffer = Buffer.from(arrayBuffer);
-          if (buffer.length > 200) {
-            await fs.promises.writeFile(filePath, buffer);
-            console.log(`Audio saqlandi (Vapi API orqali): ${filePath} (${(buffer.length / 1024).toFixed(1)} KB)`);
-            return `/recordings/${fileName}`;
-          }
-        }
+        const localFile = await saveAudioResponse(audioRes);
+        if (localFile) return localFile;
       }
     } catch (err) {
       console.warn(`Vapi API dan audio olishda xatolik (${callId}): ${err.message}`);
@@ -196,14 +214,24 @@ export async function getOrFetchCallAudioBuffer(callId, recordingUrl) {
   }
   if (!targetCallId) return null;
 
-  const localFilePath = path.join(RECORDINGS_DIR, `${targetCallId}.wav`);
-  if (fs.existsSync(localFilePath)) {
-    return localFilePath;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetCallId)) return null;
+  for (const extension of ['wav', 'mp3']) {
+    const localFilePath = path.join(RECORDINGS_DIR, `${targetCallId}.${extension}`);
+    if (fs.existsSync(localFilePath)) {
+      const buffer = await fs.promises.readFile(localFilePath);
+      if (detectAudioExtension(buffer) === extension) return localFilePath;
+    }
   }
 
   const relative = await downloadRecording(recordingUrl, targetCallId);
-  if (relative && fs.existsSync(localFilePath)) {
-    return localFilePath;
+  if (relative) {
+    const localFilePath = path.join(RECORDINGS_DIR, path.basename(relative));
+    if (fs.existsSync(localFilePath)) {
+      const buffer = await fs.promises.readFile(localFilePath);
+      if (detectAudioExtension(buffer) === path.extname(localFilePath).slice(1)) {
+        return localFilePath;
+      }
+    }
   }
   return null;
 }
@@ -746,6 +774,20 @@ app.post('/api/orders', requireAdmin, requireDatabase, async (req, res) => {
   }
 });
 
+app.delete('/api/orders/:id', requireAdmin, requireDatabase, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Buyurtma IDsi noto‘g‘ri.' });
+  }
+  try {
+    const order = await Order.findByIdAndDelete(req.params.id);
+    if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+    return res.json({ message: 'Buyurtma o‘chirildi.', order });
+  } catch (error) {
+    console.error('Buyurtmani o‘chirishda xatolik:', error);
+    return res.status(500).json({ error: 'Buyurtmani o‘chirishda xatolik yuz berdi.' });
+  }
+});
+
 app.patch('/api/orders/:id/status', requireAdmin, requireDatabase, async (req, res) => {
   const statuses = ['Yangi', 'Yetkazilmoqda', 'Yakunlandi', 'Bekor qilindi'];
   const { status } = req.body ?? {};
@@ -847,6 +889,59 @@ app.post('/api/recordings/cleanup', requireAdmin, (req, res) => {
     ...result,
     stats
   });
+});
+
+app.get('/api/recordings/:callId', requireAdmin, requireDatabase, async (req, res) => {
+  const { callId } = req.params;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callId)) {
+    return res.status(400).json({ error: 'Qo‘ng‘iroq IDsi noto‘g‘ri.' });
+  }
+
+  try {
+    const [call, order] = await Promise.all([
+      Call.findOne({ call_id: callId }).lean(),
+      Order.findOne({ call_id: callId }).lean()
+    ]);
+    let filePath;
+
+    if (call?.recording_file && /^\/recordings\/[a-zA-Z0-9_-]{1,128}\.(?:wav|mp3)$/i.test(call.recording_file)) {
+      filePath = path.join(RECORDINGS_DIR, path.basename(call.recording_file));
+    }
+
+    if (!filePath || !fs.existsSync(filePath) ||
+      detectAudioExtension(await fs.promises.readFile(filePath)) !== path.extname(filePath).slice(1)) {
+      filePath = await getOrFetchCallAudioBuffer(callId, call?.recording_url || order?.recording_url);
+    }
+    if (!filePath) {
+      return res.status(404).json({ error: 'Audio topilmadi yoki Vapi’dan qayta yuklab bo‘lmadi.' });
+    }
+
+    const extension = path.extname(filePath).slice(1).toLowerCase();
+    if (!['wav', 'mp3'].includes(extension) ||
+      detectAudioExtension(await fs.promises.readFile(filePath)) !== extension) {
+      return res.status(502).json({ error: 'Yozuv fayli yaroqli audio formatida emas.' });
+    }
+
+    const localUrl = `/recordings/${path.basename(filePath)}`;
+    await Promise.all([
+      call
+        ? Call.updateOne({ call_id: callId }, { $set: { recording_file: localUrl } })
+        : Promise.resolve(),
+      order
+        ? Order.updateOne({ _id: order._id }, { $set: { recording_url: localUrl } })
+        : Promise.resolve()
+    ]);
+
+    res.type(extension === 'mp3' ? 'audio/mpeg' : 'audio/wav');
+    res.setHeader(
+      'Content-Disposition',
+      `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${callId}.${extension}"`
+    );
+    return res.sendFile(filePath);
+  } catch (error) {
+    console.error(`Audio yozuvini olishda xatolik (${callId}):`, error);
+    return res.status(500).json({ error: 'Audio yozuvini olishda xatolik yuz berdi.' });
+  }
 });
 
 app.use('/webhook', (req, res, next) => {
