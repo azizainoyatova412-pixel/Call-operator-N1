@@ -347,6 +347,68 @@ test('admin recording endpoint serves audio and supports attachment downloads', 
   await download.arrayBuffer();
 });
 
+test('expired recording links on old orders are recovered through the Vapi call ID', async (context) => {
+  const originalReadyState = mongoose.connection.readyState;
+  const originalFetch = globalThis.fetch;
+  const originalCallFindOne = Call.findOne;
+  const originalOrderFindById = Order.findById;
+  const originalOrderUpdateOne = Order.updateOne;
+  const callId = '12345678-1234-4234-8234-123456789abc';
+  const orderId = new mongoose.Types.ObjectId();
+  const filePath = path.join(RECORDINGS_DIR, `${callId}.wav`);
+  const expiredUrl = `https://recording.example/${callId}/audio?X-Amz-Signature=expired`;
+  const audio = Buffer.alloc(512);
+  audio.write('RIFF', 0);
+  audio.write('WAVE', 8);
+  audio.write('fmt ', 12);
+  audio.write('data', 36);
+  audio.writeUInt32LE(audio.length - 44, 40);
+
+  await fs.rm(filePath, { force: true });
+  mongoose.connection.readyState = 1;
+  Call.findOne = () => ({ lean: async () => null });
+  Order.findById = (id) => {
+    assert.equal(String(id), String(orderId));
+    return {
+      lean: async () => ({ _id: orderId, recording_url: expiredUrl })
+    };
+  };
+  Order.updateOne = async () => ({ acknowledged: true });
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === expiredUrl) {
+      return new Response('<Error><Code>ExpiredRequest</Code></Error>', { status: 403 });
+    }
+    if (url === `https://api.vapi.ai/call/${callId}/mono-recording`) {
+      assert.equal(init.headers.Authorization.startsWith('Bearer '), true);
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://storage.example/recovered-audio' }
+      });
+    }
+    if (url === 'https://storage.example/recovered-audio') {
+      return new Response(audio, { status: 200, headers: { 'content-type': 'audio/wav' } });
+    }
+    return originalFetch(input, init);
+  };
+  context.after(async () => {
+    mongoose.connection.readyState = originalReadyState;
+    globalThis.fetch = originalFetch;
+    Call.findOne = originalCallFindOne;
+    Order.findById = originalOrderFindById;
+    Order.updateOne = originalOrderUpdateOne;
+    await fs.rm(filePath, { force: true });
+  });
+
+  const response = await originalFetch(`${baseUrl}/api/recordings/order-${orderId}`, {
+    headers: { 'x-admin-key': process.env.ADMIN_API_KEY }
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /audio\/wav/);
+  assert.match(response.headers.get('content-disposition'), /^inline/);
+  assert.equal(Buffer.from(await response.arrayBuffer()).subarray(0, 4).toString(), 'RIFF');
+});
+
 test('orders API filters, paginates and returns period statistics', async (context) => {
   const originalReadyState = mongoose.connection.readyState;
   const originalFind = Order.find;
