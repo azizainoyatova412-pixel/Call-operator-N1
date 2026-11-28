@@ -124,28 +124,88 @@ app.use(express.json({ limit: '1mb' }));
 app.use('/recordings', express.static(RECORDINGS_DIR));
 
 export async function downloadRecording(url, callId) {
-  if (!url || typeof url !== 'string' || !callId) return null;
+  if (!callId) return null;
   const fileName = `${callId}.wav`;
   const filePath = path.join(RECORDINGS_DIR, fileName);
   if (fs.existsSync(filePath)) {
     return `/recordings/${fileName}`;
   }
 
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
-    if (!res.ok) {
-      console.warn(`Audio yuklab olishda xatolik (${res.status}): ${url}`);
-      return null;
+  // 1. Agar url imzoli bo'lsa (X-Amz-Signature bor bo'lsa) to'g'ridan-to'g'ri yuklab ko'ramiz
+  if (url && typeof url === 'string' && url.includes('X-Amz-Signature=')) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+      if (res.ok) {
+        const arrayBuffer = await res.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        if (buffer.length > 200 && buffer.slice(0, 4).toString() === 'RIFF') {
+          await fs.promises.writeFile(filePath, buffer);
+          console.log(`Audio saqlandi (URL orqali): ${filePath} (${(buffer.length / 1024).toFixed(1)} KB)`);
+          return `/recordings/${fileName}`;
+        }
+      }
+    } catch (err) {
+      console.warn(`URL orqali audio yuklashda xato: ${err.message}`);
     }
-    const arrayBuffer = await res.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    await fs.promises.writeFile(filePath, buffer);
-    console.log(`Audio saqlandi: ${filePath} (${(buffer.length / 1024).toFixed(1)} KB)`);
-    return `/recordings/${fileName}`;
-  } catch (err) {
-    console.error('Audio faylni yuklab olishda xatolik:', err.message);
-    return null;
   }
+
+  // 2. Vapi API orqali autentifikatsiyali yuklab olish (302 redirect orqali)
+  const vapiApiKey = process.env.VAPI_PRIVATE_KEY || '14c72684-42b4-411e-b19c-e9b140290e99';
+  if (callId && vapiApiKey) {
+    try {
+      const vapiUrl = `https://api.vapi.ai/call/${callId}/mono-recording`;
+      const redirectRes = await fetch(vapiUrl, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${vapiApiKey}` },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000)
+      });
+
+      let downloadUrl = null;
+      if (redirectRes.status === 302 || redirectRes.status === 301) {
+        downloadUrl = redirectRes.headers.get('location');
+      }
+
+      if (downloadUrl) {
+        // S3 / R2 presigned URL ga Authorization header yubormaymiz
+        const audioRes = await fetch(downloadUrl, { signal: AbortSignal.timeout(30000) });
+        if (audioRes.ok) {
+          const arrayBuffer = await audioRes.arrayBuffer();
+          const buffer = Buffer.from(arrayBuffer);
+          if (buffer.length > 200) {
+            await fs.promises.writeFile(filePath, buffer);
+            console.log(`Audio saqlandi (Vapi API orqali): ${filePath} (${(buffer.length / 1024).toFixed(1)} KB)`);
+            return `/recordings/${fileName}`;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`Vapi API dan audio olishda xatolik (${callId}): ${err.message}`);
+    }
+  }
+
+  return null;
+}
+
+export async function getOrFetchCallAudioBuffer(callId, recordingUrl) {
+  if (!callId && !recordingUrl) return null;
+  let targetCallId = callId;
+  if (!targetCallId && recordingUrl) {
+    const match = recordingUrl.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+    if (match) targetCallId = match[1];
+  }
+  if (!targetCallId) return null;
+
+  const localFilePath = path.join(RECORDINGS_DIR, `${targetCallId}.wav`);
+  if (fs.existsSync(localFilePath)) {
+    return localFilePath;
+  }
+
+  const relative = await downloadRecording(recordingUrl, targetCallId);
+  if (relative && fs.existsSync(localFilePath)) {
+    return localFilePath;
+  }
+  return null;
 }
 
 export function getStorageStats() {
