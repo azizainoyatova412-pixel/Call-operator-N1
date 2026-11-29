@@ -205,15 +205,13 @@ export async function downloadRecording(url, callId) {
   return null;
 }
 
-function getCallIdFromRecordingUrl(recordingUrl) {
-  if (typeof recordingUrl !== 'string') return null;
-  const match = recordingUrl.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
-  return match?.[1] ?? null;
-}
-
 export async function getOrFetchCallAudioBuffer(callId, recordingUrl) {
   if (!callId && !recordingUrl) return null;
-  const targetCallId = callId || getCallIdFromRecordingUrl(recordingUrl);
+  let targetCallId = callId;
+  if (!targetCallId && recordingUrl) {
+    const match = recordingUrl.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+    if (match) targetCallId = match[1];
+  }
   if (!targetCallId) return null;
 
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetCallId)) return null;
@@ -894,25 +892,15 @@ app.post('/api/recordings/cleanup', requireAdmin, (req, res) => {
 });
 
 app.get('/api/recordings/:callId', requireAdmin, requireDatabase, async (req, res) => {
-  const requestedId = req.params.callId;
-  const orderIdMatch = requestedId.match(/^order-([a-f\d]{24})$/i);
-  if (!orderIdMatch && !/^[a-zA-Z0-9_-]{1,128}$/.test(requestedId)) {
+  const { callId } = req.params;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callId)) {
     return res.status(400).json({ error: 'Qo‘ng‘iroq IDsi noto‘g‘ri.' });
   }
 
   try {
-    const matchedOrder = orderIdMatch
-      ? await Order.findById(orderIdMatch[1]).lean()
-      : await Order.findOne({ call_id: requestedId }).lean();
-    const recordingUrl = matchedOrder?.recording_url;
-    const callId = matchedOrder?.call_id || (orderIdMatch ? getCallIdFromRecordingUrl(recordingUrl) : requestedId);
-    if (!callId) {
-      return res.status(404).json({ error: 'Audio yozuvni tiklash uchun qo‘ng‘iroq IDsi topilmadi.' });
-    }
-
     const [call, order] = await Promise.all([
       Call.findOne({ call_id: callId }).lean(),
-      orderIdMatch ? Promise.resolve(matchedOrder) : Order.findOne({ call_id: callId }).lean()
+      Order.findOne({ call_id: callId }).lean()
     ]);
     let filePath;
 
@@ -922,7 +910,7 @@ app.get('/api/recordings/:callId', requireAdmin, requireDatabase, async (req, re
 
     if (!filePath || !fs.existsSync(filePath) ||
       detectAudioExtension(await fs.promises.readFile(filePath)) !== path.extname(filePath).slice(1)) {
-      filePath = await getOrFetchCallAudioBuffer(callId, call?.recording_url || recordingUrl || order?.recording_url);
+      filePath = await getOrFetchCallAudioBuffer(callId, call?.recording_url || order?.recording_url);
     }
     if (!filePath) {
       return res.status(404).json({ error: 'Audio topilmadi yoki Vapi’dan qayta yuklab bo‘lmadi.' });
