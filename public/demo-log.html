@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="uz" translate="no">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google" content="notranslate">
+  <title>Demo Kirishlar Jurnali (Faqat Egasi Uchun)</title>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: 20px; margin-bottom: 6px; }
+    .muted { color: #94a3b8; font-size: 13px; line-height: 1.5; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+    input {
+      background: #0f172a;
+      color: #fff;
+      border: 1px solid #475569;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 14px;
+      outline: none;
+    }
+    input:focus { border-color: #6366f1; }
+    button {
+      background: #6366f1;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { background: #4f46e5; }
+    button.sec { background: #334155; }
+    button.sec:hover { background: #475569; }
+    table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-size: 12px; text-transform: uppercase; }
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .b-open { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+    .b-start { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .b-end { background: rgba(99, 102, 241, 0.25); color: #a5b4fc; }
+    .ref-pill {
+      background: rgba(245, 158, 11, 0.2);
+      color: #fbbf24;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 12px;
+    }
+    .err { color: #f87171; font-size: 13px; margin-top: 8px; }
+    .code-box {
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: monospace;
+      font-size: 12px;
+      color: #a5b4fc;
+      margin-top: 8px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="wrap">
+    <div id="auth-card" class="card">
+      <h1>🔐 Demo Kuzatuv Jurnali</h1>
+      <p class="muted">Bu maxfiy sahifa faqat loyiha egasi uchun. Admin panelda ko‘rinmaydi va bazadan joy olmaydi.</p>
+      <form id="auth-form" class="row">
+        <input id="key-input" type="password" placeholder="Admin kalitini kiriting..." required style="min-width:240px;">
+        <button type="submit">Kirish</button>
+      </form>
+      <div id="auth-err" class="err"></div>
+    </div>
+
+    <div id="log-card" class="card" style="display:none;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <h1>🕵️‍♂️ Kim demo havolani ochdi va gaplashdi?</h1>
+          <p class="muted">Oxirgi 100 ta harakat tezkor xotirada ko‘rsatiladi (MongoDB va diskdan 0 bayt joy oladi).</p>
+        </div>
+        <div class="row" style="margin-top:0;">
+          <button id="refresh-btn" type="button">🔄 Yangilash</button>
+          <button id="logout-btn" class="sec" type="button">Chiqish</button>
+        </div>
+      </div>
+
+      <div style="margin-top:14px;">
+        <div class="muted">Mijozlarga Telegramdan mana bunday ko‘rinishda alohida maxfiy belgili havola tashlang (mijoz kirishi bilanoq <code>?r=...</code> brauzerdan yashirinadi):</div>
+        <div class="code-box" id="example-links"></div>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Vaqt</th>
+              <th>Maxfiy belgi (Kim?)</th>
+              <th>Harakat</th>
+              <th>Davomiyligi</th>
+              <th>Qurilma</th>
+              <th>IP / Vapi Call ID</th>
+            </tr>
+          </thead>
+          <tbody id="log-tbody">
+            <tr><td colspan="6" class="muted">Yuklanmoqda...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const authCard = document.getElementById('auth-card');
+    const logCard = document.getElementById('log-card');
+    const authForm = document.getElementById('auth-form');
+    const keyInput = document.getElementById('key-input');
+    const authErr = document.getElementById('auth-err');
+    const logTbody = document.getElementById('log-tbody');
+    const exampleLinks = document.getElementById('example-links');
+
+    const base = window.location.origin;
+    exampleLinks.innerHTML = [
+      `1-mijoz uchun: ${base}/demo?r=1`,
+      `2-mijoz uchun: ${base}/demo?r=2`,
+      `3-mijoz uchun: ${base}/demo?r=3`
+    ].join('<br>');
+
+    function escapeHTML(v) {
+      return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    }
+
+    function getKey() {
+      return sessionStorage.getItem('admin_key') || '';
+    }
+
+    async function loadLogs() {
+      const key = getKey();
+      if (!key) return;
+      try {
+        const res = await fetch('/api/owner/demo-log', { headers: { 'x-admin-key': key } });
+        if (res.status === 401) {
+          sessionStorage.removeItem('admin_key');
+          authCard.style.display = 'block';
+          logCard.style.display = 'none';
+          authErr.textContent = 'Admin kaliti noto‘g‘ri.';
+          return;
+        }
+        const data = await res.json();
+        authCard.style.display = 'none';
+        logCard.style.display = 'block';
+        authErr.textContent = '';
+
+        const events = data.events || [];
+        if (!events.length) {
+          logTbody.innerHTML = '<tr><td colspan="6" class="muted">Hozircha kirishlar qayd etilmagan.</td></tr>';
+          return;
+        }
+
+        const eventLabels = {
+          page_open: '<span class="badge b-open">👀 Sahifani ochdi</span>',
+          call_start: '<span class="badge b-start">🎙️ Gaplashishni boshladi</span>',
+          call_end: '<span class="badge b-end">✅ Suhbatni tugatdi</span>'
+        };
+
+        logTbody.innerHTML = events.map(ev => {
+          const dt = new Date(ev.at).toLocaleString('uz-UZ');
+          const dur = ev.event === 'call_end' ? `${Number(ev.durationSeconds || 0)} sek` : '—';
+          const callInfo = ev.callId ? `<br><span style="color:#64748b;font-size:11px;">${escapeHTML(ev.callId)}</span>` : '';
+          return `
+            <tr>
+              <td style="white-space:nowrap;">${escapeHTML(dt)}</td>
+              <td><span class="ref-pill">${escapeHTML(ev.ref)}</span></td>
+              <td>${eventLabels[ev.event] || escapeHTML(ev.event)}</td>
+              <td>${escapeHTML(dur)}</td>
+              <td>${escapeHTML(ev.device || '—')}</td>
+              <td style="font-size:12px;">${escapeHTML(ev.ip || '—')}${callInfo}</td>
+            </tr>
+          `;
+        }).join('');
+      } catch (e) {
+        logTbody.innerHTML = `<tr><td colspan="6" class="err">Xatolik: ${escapeHTML(e.message)}</td></tr>`;
+      }
+    }
+
+    authForm.onsubmit = (e) => {
+      e.preventDefault();
+      const k = keyInput.value.trim();
+      if (!k) return;
+      sessionStorage.setItem('admin_key', k);
+      loadLogs();
+    };
+
+    document.getElementById('refresh-btn').onclick = loadLogs;
+    document.getElementById('logout-btn').onclick = () => {
+      sessionStorage.removeItem('admin_key');
+      authCard.style.display = 'block';
+      logCard.style.display = 'none';
+    };
+
+    if (getKey()) loadLogs();
+  </script>
+</body>
+
+</html>

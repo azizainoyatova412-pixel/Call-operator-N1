@@ -1158,7 +1158,7 @@
         <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
           <div>
             <h2 style="font-size: 16px; font-weight: 700;">📞 Qo‘ng‘iroqlar tarixi va audio yozuvlar</h2>
-            <p style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">Vapi webhook orqali kelgan barcha qo‘ng‘iroqlar, transkriptlar va serverda saqlangan audio fayllar</p>
+            <p style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">Faqat buyurtma rasmiylashtirilgan qo‘ng‘iroqlarning transkriptlari, xulosasi va audio isbotlari saqlanadi</p>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <div style="display:inline-flex;align-items:center;gap:6px;background:#f8fafc;padding:6px 12px;border-radius:8px;border:1px solid var(--border);font-size:12px;">
@@ -1178,7 +1178,7 @@
           <div style="display:flex;align-items:flex-start;gap:10px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;padding:10px 14px;border-radius:8px;font-size:12px;line-height:1.5;margin-bottom:14px;">
             <span style="font-size:16px;">ℹ️</span>
             <div>
-              <b>Xavfsiz audio saqlash siyosati:</b> Vapi audiolarni faqat 14 kun saqlaydi, shuning uchun barcha qo‘ng‘iroq audiolari avtomatik serveringizga yuklab olinadi. Disk xotirasini tejash maqsadida <b>60 kundan oshgan eski audio yozuvlar avtomatik tozalanadi</b>. Suhbat transkripti, xulosa va buyurtmalar MongoDB bazangizda doimiy saqlanadi.
+              <b>Xavfsiz audio saqlash siyosati:</b> Xotirani tejash maqsadida faqat <b>buyurtma olingan qo‘ng‘iroqlar</b> saqlanadi (chala suhbatlar bazaga yozilmaydi). Vapi audiolarni 14 kun saqlagani uchun tasdiqlangan buyurtma audiolari serveringizga yuklab olinadi va <b>60 kundan oshgan eski audio fayllar avtomatik tozalanadi</b>.
             </div>
           </div>
 
@@ -1770,7 +1770,7 @@
       try {
         await apiRequest(`/api/orders/${encodeURIComponent(id)}`, { method: 'DELETE' });
         showNotice('Buyurtma o‘chirildi.', 'success');
-        await loadOrders();
+        await Promise.all([loadOrders(), loadCalls(currentCallsPage), loadStorageStats()]);
       } catch (err) {
         showNotice(err.message, 'error');
       }
@@ -2113,7 +2113,7 @@
         renderCallsPagination(data.total || 0, data.pages || 1, page);
       } catch (err) {
         console.error('loadCalls xatosi:', err);
-        callsTbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--danger);">Xatolik: ${escapeHtml(err.message)}</td></tr>`;
+        callsTbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--danger);">Xatolik: ${escapeHTML(err.message)}</td></tr>`;
       }
     }
 
@@ -2130,7 +2130,7 @@
         });
         const durationText = formatDuration(c.duration_seconds);
         const phone = c.customer_phone || '—';
-        const name = c.customer_name ? `<strong>${escapeHtml(c.customer_name)}</strong><br>` : '';
+        const name = c.customer_name ? `<strong>${escapeHTML(c.customer_name)}</strong><br>` : '';
         const endedReason = c.ended_reason || 'Yakunlandi';
         const summary = c.summary || 'Xulosa mavjud emas';
         const costStr = c.cost ? `$${Number(c.cost).toFixed(4)}` : '$0.00';
@@ -2145,8 +2145,8 @@
           audioHtml = `
             <div style="display:flex;flex-direction:column;gap:3px;">
               <audio controls preload="none" ${audioSource
-                ? `src="${escapeHtml(audioSource)}"`
-                : `data-recording-call-id="${escapeHtml(c.call_id)}"`} style="height:28px;width:150px;"></audio>
+                ? `src="${escapeHTML(audioSource)}"`
+                : `data-recording-call-id="${escapeHTML(c.call_id)}"`} style="height:28px;width:150px;"></audio>
               <small style="font-size:10px;color:${isLocal ? 'var(--success)' : 'var(--warning)'};font-weight:600;">${badgeText}</small>
             </div>
           `;
@@ -2157,7 +2157,7 @@
           const ord = c.order_id;
           orderHtml = `
             <span style="display:inline-flex;align-items:center;gap:4px;background:#dcfce7;color:#15803d;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:600;">
-              📦 ${escapeHtml(ord.product_name || 'Buyurtma')} (${ord.quantity || 1}x)
+              📦 ${escapeHTML(ord.product_name || 'Buyurtma')} (${ord.quantity || 1}x)
             </span>
           `;
         }
@@ -2165,19 +2165,19 @@
         return `
           <tr>
             <td style="white-space:nowrap;font-size:12px;color:var(--text-muted);">${dateStr}</td>
-            <td style="font-size:13px;">${name}<span style="color:var(--text-main);font-weight:500;">${escapeHtml(phone)}</span></td>
+            <td style="font-size:13px;">${name}<span style="color:var(--text-main);font-weight:500;">${escapeHTML(phone)}</span></td>
             <td style="white-space:nowrap;font-size:12px;font-weight:600;">⏱️ ${durationText}</td>
-            <td><span class="badge" style="background:#f1f5f9;color:#475569;font-size:11px;">${escapeHtml(endedReason)}</span></td>
+            <td><span class="badge" style="background:#f1f5f9;color:#475569;font-size:11px;">${escapeHTML(endedReason)}</span></td>
             <td>
-              <div style="max-width:260px;font-size:12px;color:var(--text-main);line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;" title="${escapeHtml(summary)}">
-                ${escapeHtml(summary)}
+              <div style="max-width:260px;font-size:12px;color:var(--text-main);line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;" title="${escapeHTML(summary)}">
+                ${escapeHTML(summary)}
               </div>
             </td>
             <td>${audioHtml}</td>
             <td>${orderHtml}</td>
             <td style="font-size:12px;font-weight:600;color:var(--text-muted);">${costStr}</td>
             <td>
-              <button class="btn btn-secondary view-transcript-btn" type="button" style="padding:4px 8px;font-size:11px;" data-call-id="${escapeHtml(c.call_id)}">
+              <button class="btn btn-secondary view-transcript-btn" type="button" style="padding:4px 8px;font-size:11px;" data-call-id="${escapeHTML(c.call_id)}">
                 👁 Ko‘rish
               </button>
             </td>
@@ -2245,7 +2245,7 @@
         summaryBox.style.padding = '10px 12px';
         summaryBox.style.fontSize = '12px';
         summaryBox.style.color = '#1e40af';
-        summaryBox.innerHTML = `<strong>📝 Suhbat xulosasi:</strong> ${escapeHtml(call.summary)}`;
+        summaryBox.innerHTML = `<strong>📝 Suhbat xulosasi:</strong> ${escapeHTML(call.summary)}`;
         transcriptModalBody.appendChild(summaryBox);
       }
 
@@ -2269,17 +2269,17 @@
             bubble.style.background = 'rgba(99, 102, 241, 0.1)';
             bubble.style.color = '#312e81';
             bubble.style.alignSelf = 'flex-start';
-            bubble.innerHTML = `<strong>👤 Mijoz:</strong> ${escapeHtml(messageText)}`;
+            bubble.innerHTML = `<strong>👤 Mijoz:</strong> ${escapeHTML(messageText)}`;
           } else if (role === 'system') {
             bubble.style.background = '#f1f5f9';
             bubble.style.color = '#64748b';
             bubble.style.fontSize = '11px';
-            bubble.innerHTML = `<em>⚙️ Tizim:</em> ${escapeHtml(messageText)}`;
+            bubble.innerHTML = `<em>⚙️ Tizim:</em> ${escapeHTML(messageText)}`;
           } else {
             bubble.style.background = 'rgba(16, 185, 129, 0.12)';
             bubble.style.color = '#065f46';
             bubble.style.alignSelf = 'flex-end';
-            bubble.innerHTML = `<strong>🤖 AI Operator:</strong> ${escapeHtml(messageText)}`;
+            bubble.innerHTML = `<strong>🤖 AI Operator:</strong> ${escapeHTML(messageText)}`;
           }
           transcriptModalBody.appendChild(bubble);
         }

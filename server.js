@@ -120,7 +120,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 app.use('/recordings', express.static(RECORDINGS_DIR));
 
 function detectAudioExtension(buffer) {
@@ -542,8 +542,83 @@ app.get(['/', '/demo', '/operator-test'], (_req, res) => {
   res.sendFile(fileURLToPath(new URL('./public/index.html', import.meta.url)));
 });
 
+app.get('/demo-log', (_req, res) => {
+  res.sendFile(fileURLToPath(new URL('./public/demo-log.html', import.meta.url)));
+});
+
 app.get('/admin', (_req, res) => {
   res.sendFile(fileURLToPath(new URL('./public/admin.html', import.meta.url)));
+});
+
+const DEMO_EVENTS = [];
+const MAX_DEMO_EVENTS = 100;
+
+function detectDevice(ua = '') {
+  if (/Telegram/i.test(ua)) return /iPhone|iPad/i.test(ua) ? 'iPhone (Telegram)' : 'Android (Telegram)';
+  if (/iPhone|iPad/i.test(ua)) return 'iPhone / Safari';
+  if (/Android/i.test(ua)) return 'Android';
+  if (/Windows/i.test(ua)) return 'Windows';
+  if (/Macintosh/i.test(ua)) return 'Mac';
+  return 'Noma’lum qurilma';
+}
+
+async function sendTelegramDemoAlert(entry) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId || entry.event === 'page_open') return;
+
+  const icon = entry.event === 'call_start' ? '🎙️ Demo suhbat boshlandi' : '✅ Demo suhbat tugadi';
+  const durLine = entry.event === 'call_end' ? `\n⏱ <b>Davomiyligi:</b> ${entry.durationSeconds} sek` : '';
+  const text = `<b>${icon}</b>\n\n` +
+    `🕵️‍♂️ <b>Havola kodi (r):</b> <code>${entry.ref}</code>\n` +
+    `📱 <b>Qurilma:</b> ${entry.device}${durLine}\n` +
+    `🕒 <b>Vaqt:</b> ${new Date(entry.at).toLocaleString('uz-UZ')}`;
+
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {}
+}
+
+app.post('/api/demo/track', (req, res) => {
+  const { ref, event, callId, durationSeconds } = req.body ?? {};
+  const allowedEvents = ['page_open', 'call_start', 'call_end'];
+  if (!allowedEvents.includes(event)) {
+    return res.status(400).json({ error: 'Noto‘g‘ri event turi.' });
+  }
+
+  const safeRef = typeof ref === 'string' && ref.trim() ? ref.trim().slice(0, 64) : 'direct';
+  const safeCallId = typeof callId === 'string' ? callId.trim().slice(0, 128) : '';
+  const safeDuration = Number.isFinite(Number(durationSeconds)) ? Math.max(0, Math.round(Number(durationSeconds))) : 0;
+  const forwarded = req.get('x-forwarded-for');
+  const ip = (forwarded ? forwarded.split(',')[0].trim() : req.ip) || '';
+  const device = detectDevice(req.get('user-agent') || '');
+
+  const entry = {
+    at: new Date().toISOString(),
+    ref: safeRef,
+    event,
+    durationSeconds: safeDuration,
+    callId: safeCallId,
+    device,
+    ip
+  };
+
+  DEMO_EVENTS.unshift(entry);
+  if (DEMO_EVENTS.length > MAX_DEMO_EVENTS) {
+    DEMO_EVENTS.length = MAX_DEMO_EVENTS;
+  }
+
+  sendTelegramDemoAlert(entry).catch(() => {});
+  return res.sendStatus(204);
+});
+
+app.get('/api/owner/demo-log', requireAdmin, (_req, res) => {
+  return res.json({ events: DEMO_EVENTS });
 });
 
 app.get('/api/auth/verify', requireAdmin, (_req, res) => {
@@ -783,6 +858,22 @@ app.delete('/api/orders/:id', requireAdmin, requireDatabase, async (req, res) =>
   try {
     const order = await Order.findByIdAndDelete(req.params.id);
     if (!order) return res.status(404).json({ error: 'Buyurtma topilmadi.' });
+
+    try {
+      const deletedCall = await Call.findOneAndDelete({
+        $or: [
+          { order_id: order._id },
+          ...(order.call_id ? [{ call_id: order.call_id }] : [])
+        ]
+      });
+      const recPath = deletedCall?.recording_file || (order.recording_url?.startsWith('/recordings/') ? order.recording_url : '');
+      if (recPath && /^\/recordings\/[a-zA-Z0-9_-]{1,128}\.(?:wav|mp3)$/i.test(recPath)) {
+        await fs.promises.unlink(path.join(RECORDINGS_DIR, path.basename(recPath))).catch(() => {});
+      }
+    } catch (cleanupErr) {
+      console.warn('Buyurtma qo‘ng‘irog‘ini tozalashda ogohlantirish:', cleanupErr.message);
+    }
+
     return res.json({ message: 'Buyurtma o‘chirildi.', order });
   } catch (error) {
     console.error('Buyurtmani o‘chirishda xatolik:', error);
@@ -978,15 +1069,22 @@ app.post('/webhook/vapi', async (req, res) => {
 
   // Vapi qo'ng'iroq yakunlanganda hisobot (summary, audio recording, duration, messages, transcript) yuboradi
   if (message?.type === 'end-of-call-report') {
-    sendTelegramCallReport(message).catch((err) => {
-      console.error('Call report yuborishda xatolik:', err);
-    });
+    if (mongoose.connection.readyState !== 1) {
+      return res.sendStatus(200);
+    }
 
     try {
       const callId = message.call?.id || message.callId || message.id || `call_${Date.now()}`;
-      const recordingUrl = message.recordingUrl || message.stereoRecordingUrl || message.artifact?.recordingUrl || '';
+      const recordingUrl =
+        message.recordingUrl ||
+        message.stereoRecordingUrl ||
+        message.artifact?.recordingUrl ||
+        message.artifact?.stereoRecordingUrl ||
+        message.artifact?.recording?.mono?.combinedUrl ||
+        message.artifact?.recording?.stereoUrl ||
+        '';
       const summary = message.summary || message.analysis?.summary || '';
-      const duration = Number(message.durationSeconds || message.duration || 0);
+      const duration = Number(message.durationSeconds || message.duration || message.call?.durationSeconds || 0);
       const endedReason = message.endedReason || message.call?.endedReason || '';
       const transcript = message.transcript || message.artifact?.transcript || '';
       const messages = Array.isArray(message.messages)
@@ -998,39 +1096,39 @@ app.post('/webhook/vapi', async (req, res) => {
       const startedAt = message.startedAt || message.call?.startedAt;
       const endedAt = message.endedAt || message.call?.endedAt;
 
-      // 1. Audio faylni o'z serverimizga yuklab olamiz (Vapi 14 kunda o'chirib yuboradi)
+      // 1. Avval ushbu qo'ng'iroqda buyurtma rasmiylashtirilganini tekshiramiz
+      let order = callId ? await Order.findOne({ call_id: callId }) : null;
+      if (!order && customerPhone) {
+        const digits = customerPhone.replace(/\D/g, '');
+        if (digits.length >= 7) {
+          const lastSeven = digits.slice(-7);
+          const regex = new RegExp(escapeRegex(lastSeven) + '$');
+          const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+          order = await Order.findOne({
+            customer_phone: { $regex: regex },
+            created_at: { $gte: fifteenMinutesAgo }
+          }).sort({ created_at: -1 });
+        }
+      }
+
+      // Buyurtma olinmagan (chala/sinov) suhbatlarni xotirani tejash uchun saqlamaymiz
+      if (!order) {
+        console.log(`Buyurtma olinmagan suhbat saqlanmadi (${callId}).`);
+        return res.sendStatus(200);
+      }
+
+      // 2. Buyurtma tasdiqlangan bo'lsa, audio faylni o'z serverimizga yuklab olamiz
       let localRecordingFile = '';
-      if (recordingUrl && callId) {
+      if (callId && (recordingUrl || /^[0-9a-f-]{36}$/i.test(callId))) {
         localRecordingFile = await downloadRecording(recordingUrl, callId);
       }
 
-      // 2. Buyurtmani qidiramiz va bog'laymiz
-      let linkedOrderId = null;
-      if (callId) {
-        let order = await Order.findOne({ call_id: callId });
-        if (!order && customerPhone) {
-          const digits = customerPhone.replace(/\D/g, '');
-          if (digits.length >= 7) {
-            const lastSeven = digits.slice(-7);
-            const regex = new RegExp(escapeRegex(lastSeven) + '$');
-            const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-            order = await Order.findOne({
-              customer_phone: { $regex: regex },
-              created_at: { $gte: fifteenMinutesAgo }
-            }).sort({ created_at: -1 });
-          }
-        }
-
-        if (order) {
-          linkedOrderId = order._id;
-          order.call_id = callId;
-          order.recording_url = localRecordingFile || recordingUrl || order.recording_url;
-          order.summary = summary || order.summary;
-          order.duration_seconds = duration || order.duration_seconds;
-          await order.save();
-          console.log(`Qo‘ng‘iroq (${callId}) buyurtmaga bog‘landi (${order._id})`);
-        }
-      }
+      order.call_id = callId;
+      order.recording_url = localRecordingFile || recordingUrl || order.recording_url;
+      order.summary = summary || order.summary;
+      order.duration_seconds = duration || order.duration_seconds;
+      await order.save();
+      console.log(`Qo‘ng‘iroq (${callId}) buyurtmaga bog‘landi (${order._id})`);
 
       // 3. Call kolleksiyasiga saqlash (idempotent upsert - callId unique index)
       await Call.findOneAndUpdate(
@@ -1038,8 +1136,8 @@ app.post('/webhook/vapi', async (req, res) => {
         {
           $set: {
             call_id: callId,
-            customer_phone: customerPhone ? formatUzPhone(customerPhone) : '',
-            customer_name: customerName,
+            customer_phone: customerPhone ? formatUzPhone(customerPhone) : (order.customer_phone || ''),
+            customer_name: customerName || order.customer_name || '',
             started_at: startedAt ? new Date(startedAt) : undefined,
             ended_at: endedAt ? new Date(endedAt) : new Date(),
             duration_seconds: duration,
@@ -1050,13 +1148,17 @@ app.post('/webhook/vapi', async (req, res) => {
             cost,
             recording_url: recordingUrl,
             recording_file: localRecordingFile || '',
-            ...(linkedOrderId ? { order_id: linkedOrderId } : {})
+            order_id: order._id
           }
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
       );
 
-      console.log(`Qo‘ng‘iroq MongoDB'ga saqlandi: ${callId}`);
+      sendTelegramCallReport(message).catch((err) => {
+        console.error('Call report yuborishda xatolik:', err);
+      });
+
+      console.log(`Buyurtmali qo‘ng‘iroq MongoDB'ga saqlandi: ${callId}`);
     } catch (saveCallErr) {
       console.error('Call hisobotini saqlashda xatolik:', saveCallErr);
     }

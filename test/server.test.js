@@ -215,6 +215,7 @@ test('admin endpoints report unavailable database after authentication', async (
 test('orders can be deleted by an authenticated admin', async (context) => {
   const originalReadyState = mongoose.connection.readyState;
   const originalFindByIdAndDelete = Order.findByIdAndDelete;
+  const originalCallFindOneAndDelete = Call.findOneAndDelete;
   const deletedOrder = { _id: new mongoose.Types.ObjectId(), customer_name: 'Ali' };
   let deletedId;
 
@@ -223,9 +224,11 @@ test('orders can be deleted by an authenticated admin', async (context) => {
     deletedId = id;
     return deletedOrder;
   };
+  Call.findOneAndDelete = async () => null;
   context.after(() => {
     mongoose.connection.readyState = originalReadyState;
     Order.findByIdAndDelete = originalFindByIdAndDelete;
+    Call.findOneAndDelete = originalCallFindOneAndDelete;
   });
 
   const unauthorized = await fetch(`${baseUrl}/api/orders/${deletedOrder._id}`, {
@@ -544,6 +547,47 @@ test('end-of-call-report stores call in Call collection and links with order', a
   assert.equal(savedCallUpdate.$set.order_id, mockOrder._id);
 });
 
+test('end-of-call-report skips saving calls without an order', async (context) => {
+  const originalReadyState = mongoose.connection.readyState;
+  const originalCallFindOneAndUpdate = Call.findOneAndUpdate;
+  const originalOrderFindOne = Order.findOne;
+
+  mongoose.connection.readyState = 1;
+  let callSaved = false;
+
+  Call.findOneAndUpdate = async () => {
+    callSaved = true;
+    return null;
+  };
+  Order.findOne = async () => null;
+
+  context.after(() => {
+    mongoose.connection.readyState = originalReadyState;
+    Call.findOneAndUpdate = originalCallFindOneAndUpdate;
+    Order.findOne = originalOrderFindOne;
+  });
+
+  const response = await fetch(`${baseUrl}/webhook/vapi`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-vapi-secret': process.env.WEBHOOK_SECRET
+    },
+    body: JSON.stringify({
+      message: {
+        type: 'end-of-call-report',
+        call: { id: 'call_incomplete_999', cost: 0.01 },
+        durationSeconds: 18,
+        endedReason: 'customer-ended-call',
+        transcript: 'Salom, narxlarni ko‘rib chiqyapman'
+      }
+    })
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(callSaved, false);
+});
+
 test('calls API returns paginated calls and storage endpoints work', async (context) => {
   const originalReadyState = mongoose.connection.readyState;
   const originalCallFind = Call.find;
@@ -587,4 +631,32 @@ test('calls API returns paginated calls and storage endpoints work', async (cont
   assert.equal(cleanupRes.status, 200);
   const cleanupBody = await cleanupRes.json();
   assert.equal(typeof cleanupBody.deletedCount, 'number');
+});
+
+test('silent demo tracking records events in memory and requires admin key to view', async () => {
+  const badTrack = await fetch(`${baseUrl}/api/demo/track`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ref: '1', event: 'invalid' })
+  });
+  assert.equal(badTrack.status, 400);
+
+  const okTrack = await fetch(`${baseUrl}/api/demo/track`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ref: 'mijoz-2', event: 'call_start', callId: 'call_demo_1' })
+  });
+  assert.equal(okTrack.status, 204);
+
+  const unauthLog = await fetch(`${baseUrl}/api/owner/demo-log`);
+  assert.equal(unauthLog.status, 401);
+
+  const authLog = await fetch(`${baseUrl}/api/owner/demo-log`, {
+    headers: { 'x-admin-key': process.env.ADMIN_API_KEY }
+  });
+  assert.equal(authLog.status, 200);
+  const body = await authLog.json();
+  assert.equal(body.events[0].ref, 'mijoz-2');
+  assert.equal(body.events[0].event, 'call_start');
+  assert.equal(body.events[0].callId, 'call_demo_1');
 });

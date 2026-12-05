@@ -254,6 +254,45 @@
     let callActive = false;
     let callSeconds = 0;
     let timerInterval = null;
+    let currentCallId = '';
+
+    // Mijoz sezmaydigan maxfiy kuzatuv kodi (?r=1, ?r=2, ?r=ali va h.k.)
+    const demoRef = (() => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const fromUrl = (params.get('r') || params.get('ref') || params.get('u') || params.get('c') || params.get('mijoz') || '').trim().slice(0, 64);
+        if (fromUrl) {
+          sessionStorage.setItem('demo_ref', fromUrl);
+          // Havoladagi ?r=... qismini darhol yashirish (mijoz sezmasligi uchun)
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', window.location.pathname);
+          }
+          return fromUrl;
+        }
+        return (sessionStorage.getItem('demo_ref') || '').trim().slice(0, 64);
+      } catch {
+        return '';
+      }
+    })();
+
+    function sendDemoTrack(eventType, extra = {}) {
+      try {
+        const payload = JSON.stringify({
+          ref: demoRef || 'direct',
+          event: eventType,
+          callId: currentCallId || extra.callId || '',
+          durationSeconds: extra.durationSeconds ?? callSeconds
+        });
+        fetch('/api/demo/track', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true
+        }).catch(() => {});
+      } catch {}
+    }
+
+    sendDemoTrack('page_open');
 
     const callBtn = document.getElementById('call-btn');
     const callIcon = document.getElementById('call-icon');
@@ -339,6 +378,8 @@
       });
 
       instance.on('call-end', () => {
+        sendDemoTrack('call_end', { durationSeconds: callSeconds });
+        currentCallId = '';
         resetUI('⚪ Qo‘ng‘iroq yakunlandi. Yana gaplashish uchun bosing.', '');
       });
 
@@ -357,7 +398,8 @@
         try {
           const inst = window.vapiSDK.run({
             apiKey: PUBLIC_KEY,
-            assistant: ASSISTANT_ID
+            assistant: ASSISTANT_ID,
+            ...(demoRef ? { assistantOverrides: { metadata: { client_ref: demoRef } } } : {})
           });
           if (inst) {
             vapi = inst;
@@ -400,7 +442,11 @@
 
       try {
         const inst = await loadVapi();
-        await inst.start(ASSISTANT_ID);
+        const started = demoRef
+          ? await inst.start(ASSISTANT_ID, { metadata: { client_ref: demoRef } })
+          : await inst.start(ASSISTANT_ID);
+        currentCallId = started?.id || '';
+        sendDemoTrack('call_start', { callId: currentCallId, durationSeconds: 0 });
       } catch (err) {
         console.error('Start error:', err);
         callBtn.disabled = false;
